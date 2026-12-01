@@ -1,6 +1,7 @@
 """AI integration for Voice Khata Ledger.
 
-- Speech-to-Text: Sarvam AI (`saaras:v4` via official `sarvamai` SDK)
+- Live Speech-to-Text: Google Gemini Live (`gemini-3.5-transcribe-live` via `google-genai` SDK)
+- Recorded/Uploaded Audio Speech-to-Text: Google Gemini (`gemini-3.5-flash-lite` via `google-genai` SDK)
   Supports Hindi, Bengali, English, automatic language detection,
   and code-mixed speech while preserving original spoken languages.
 - Transaction Extraction: Google Gemini (`gemini-3.5-flash-lite` via `google-genai` SDK)
@@ -12,25 +13,24 @@ Audio bytes are kept strictly in memory during processing and never saved to dis
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal, TypeVar
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from sarvamai import SarvamAI
-from sarvamai.core.api_error import ApiError as SarvamApiError
 
 SARVAM_TRANSCRIBE_MODEL = "saaras:v4"
 GEMINI_LIVE_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
 GEMINI_LIVE_SAMPLE_RATE = 16000
-TRANSCRIBE_MODEL = SARVAM_TRANSCRIBE_MODEL
+GEMINI_AUDIO_TRANSCRIBE_MODEL = "gemini-3.5-flash-lite"
+TRANSCRIBE_MODEL = GEMINI_AUDIO_TRANSCRIBE_MODEL
 EXTRACTION_MODEL = "gemini-3.5-flash-lite"
 
 MIN_AUDIO_BYTES = 128
@@ -150,13 +150,73 @@ class ExtractionError(AIServiceError):
 
 
 class TranscriptionResult(BaseModel):
-    """Structured speech-to-text output from Sarvam AI saaras:v4."""
+    """Structured speech-to-text output from Gemini transcription."""
 
     transcript: str
     language_code: str = "unknown"
     language_probability: float | None = None
     request_id: str = ""
     mode: str = "codemix"
+
+
+class AudioTranscriptionOutput(BaseModel):
+    """Structured JSON schema returned by Gemini audio transcription."""
+
+    transcript: str = Field(
+        default="",
+        description="Verbatim transcript preserving original spoken language/script, or empty string if silent/inaudible.",
+    )
+    language_code: str = Field(
+        default="unknown",
+        description="Detected primary BCP-47 language code: 'hi-IN', 'bn-IN', 'en-IN', or 'unknown'.",
+    )
+    language_probability: float | None = Field(
+        default=None,
+        description="Confidence score between 0.0 and 1.0 if known.",
+    )
+
+
+AUDIO_TRANSCRIPTION_SYSTEM_INSTRUCTION = """You are an accurate multilingual speech-to-text transcriber for Indian small-business accounting (Khata).
+Rules:
+1. Transcribe the spoken audio verbatim without summarizing, translating, or inventing words.
+2. Support English, Hindi (Devanagari script), Bengali (Bengali script), and code-mixed Hinglish/Benglish.
+3. Preserve spoken numbers/amounts accurately (e.g. "200", "500", "half", "आधे", "অর্ধেক") and use the provided customer name spellings when they match what was spoken.
+4. If the audio is silent, noise-only, or unintelligible, return an empty transcript string "".
+5. Return ONLY JSON matching the requested schema."""
+
+_GEMINI_MIME_ALIASES: dict[str, str] = {
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+    "audio/x-m4a": "audio/mp4",
+    "audio/m4a": "audio/mp4",
+    "audio/x-flac": "audio/flac",
+}
+
+_T = TypeVar("_T")
+
+
+def _call_with_retry(fn: Callable[[], _T], attempts: int = 3) -> _T:
+    """Retry transient Gemini API errors (429/5xx/UNAVAILABLE) with short backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except (MissingAPIKeyError, TranscriptionError, ExtractionError):
+            raise
+        except Exception as exc:
+            last_exc = exc
+            status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+            is_transient = (
+                status_code in (429, 500, 502, 503, 504)
+                or "503" in str(exc)
+                or "UNAVAILABLE" in str(exc)
+            )
+            if is_transient and attempt < attempts - 1:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 class ExtractedTransactionItem(BaseModel):
@@ -261,7 +321,8 @@ def _resolve_secret(
     explicit_key: str | None = None,
 ) -> str:
     """Resolve an API key from explicit arg, .env/env vars, or Streamlit secrets."""
-    load_dotenv(dotenv_path=Path(".env"), override=False)
+    current_env = (os.environ.get(env_var) or "").strip()
+    load_dotenv(dotenv_path=Path(".env"), override=not current_env)
 
     candidates: list[str | None] = [
         explicit_key,
@@ -455,6 +516,43 @@ def format_detected_language(language_code: str | None) -> str:
     return LANGUAGE_DISPLAY_NAMES.get(language_code, language_code)
 
 
+def _parse_audio_transcription_response(
+    response: Any,
+    fallback_language_code: str,
+) -> tuple[str, str, float | None, str]:
+    """Parse a Gemini generate_content audio transcription response."""
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, AudioTranscriptionOutput):
+        transcript = (parsed.transcript or "").strip()
+        lang = (parsed.language_code or "").strip() or fallback_language_code
+        return transcript, lang, parsed.language_probability, ""
+
+    direct_transcript = getattr(response, "transcript", None)
+    if direct_transcript is not None:
+        transcript = str(direct_transcript).strip()
+        lang = (getattr(response, "language_code", None) or fallback_language_code)
+        prob = getattr(response, "language_probability", None)
+        req_id = getattr(response, "request_id", None) or ""
+        return transcript, str(lang), float(prob) if prob is not None else None, str(req_id)
+
+    raw_text = (getattr(response, "text", None) or "").strip()
+    if not raw_text:
+        return "", fallback_language_code, None, ""
+
+    cleaned = _strip_json_fences(raw_text)
+    if cleaned.startswith("{"):
+        try:
+            payload = json.loads(cleaned)
+            validated = AudioTranscriptionOutput.model_validate(payload)
+            transcript = (validated.transcript or "").strip()
+            lang = (validated.language_code or "").strip() or fallback_language_code
+            return transcript, lang, validated.language_probability, ""
+        except (json.JSONDecodeError, ValidationError):
+            pass
+
+    return raw_text, fallback_language_code, None, ""
+
+
 def transcribe_audio_detailed(
     audio_bytes: bytes,
     mime_type: str | None = None,
@@ -462,17 +560,18 @@ def transcribe_audio_detailed(
     filename: str | None = None,
     customer_names: list[str] | None = None,
     mode: Literal["auto", "codemix", "transcribe"] = "auto",
-    client: SarvamAI | None = None,
+    client: genai.Client | None = None,
 ) -> TranscriptionResult:
-    """Transcribe in-memory audio bytes using Sarvam AI saaras:v4.
+    """Transcribe in-memory audio bytes using Google Gemini.
 
     Audio bytes are sent directly from an in-memory buffer and never saved to disk.
     """
-    upload_filename, resolved_mime, codec = validate_and_describe_audio(
+    _, resolved_mime, _ = validate_and_describe_audio(
         audio_bytes=audio_bytes,
         mime_type=mime_type,
         filename=filename,
     )
+    gemini_mime = _GEMINI_MIME_ALIASES.get(resolved_mime, resolved_mime)
 
     language_code = LANGUAGE_CODE_HINTS.get(language_hint, "unknown")
     resolved_mode = _resolve_transcription_mode(language_hint, mode)
@@ -484,40 +583,49 @@ def transcribe_audio_detailed(
             if cleaned and cleaned not in keyterms:
                 keyterms.append(cleaned)
 
-    active_client = client or create_sarvam_client()
+    active_client = client or create_genai_client()
+
+    mode_instruction = (
+        "Preserve natural code-mixing (Hinglish/Benglish) and native scripts as spoken."
+        if resolved_mode == "codemix"
+        else "Use clean standard script and numerals."
+    )
+    prompt = (
+        f"Language hint: {language_hint} ({language_code}). {mode_instruction}\n"
+        f"Domain terms & customer names to recognize accurately: {', '.join(keyterms)}\n"
+        "Transcribe the spoken audio faithfully into JSON."
+    )
+    config = types.GenerateContentConfig(
+        system_instruction=AUDIO_TRANSCRIPTION_SYSTEM_INSTRUCTION,
+        temperature=0.0,
+        response_mime_type="application/json",
+        response_schema=AudioTranscriptionOutput,
+    )
+    audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=gemini_mime)
 
     try:
-        response = active_client.speech_to_text.transcribe(
-            file=(upload_filename, io.BytesIO(audio_bytes), resolved_mime),
-            model=SARVAM_TRANSCRIBE_MODEL,
-            mode=resolved_mode,
-            language_code=language_code,
-            input_audio_codec=codec,
-            keyterms=keyterms,
+        response = _call_with_retry(
+            lambda: active_client.models.generate_content(
+                model=GEMINI_AUDIO_TRANSCRIBE_MODEL,
+                contents=[audio_part, prompt],
+                config=config,
+            )
         )
     except MissingAPIKeyError:
         raise
-    except SarvamApiError as exc:
-        status = getattr(exc, "status_code", None)
-        status_info = f"HTTP {status}" if status else "API error"
-        raise TranscriptionError(
-            f"Sarvam AI speech recognition failed ({status_info}). Please check your audio or try again."
-        ) from exc
     except Exception as exc:
         raise TranscriptionError(
-            f"Speech recognition failed ({type(exc).__name__}). Please try again or type the transcript manually."
+            f"Gemini speech recognition failed ({type(exc).__name__}). Please try again or type the transcript manually."
         ) from exc
 
-    transcript = (getattr(response, "transcript", None) or "").strip()
+    transcript, detected_code, prob, req_id = _parse_audio_transcription_response(
+        response, language_code
+    )
     if _is_poor_transcript(transcript):
         raise TranscriptionError(
             "Audio could not be transcribed clearly (silence or background noise). "
             "Please record again or type/edit the transcript manually."
         )
-
-    detected_code = getattr(response, "language_code", None) or language_code
-    prob = getattr(response, "language_probability", None)
-    req_id = getattr(response, "request_id", None) or ""
 
     return TranscriptionResult(
         transcript=transcript,
@@ -535,7 +643,7 @@ def transcribe_audio(
     filename: str | None = None,
     customer_names: list[str] | None = None,
     mode: Literal["auto", "codemix", "transcribe"] = "auto",
-    client: SarvamAI | None = None,
+    client: genai.Client | None = None,
 ) -> str:
     """Convenience wrapper returning only the transcribed text string."""
     result = transcribe_audio_detailed(
@@ -699,28 +807,18 @@ def extract_transactions(
         response_schema=ExtractionResponse,
     )
 
-    last_exc: Exception | None = None
-    for attempt in range(3):
-        try:
-            response = active_client.models.generate_content(
+    try:
+        response = _call_with_retry(
+            lambda: active_client.models.generate_content(
                 model=EXTRACTION_MODEL,
                 contents=prompt,
                 config=config,
             )
-            return parse_extraction_response(response, cleaned_transcript)
-        except MissingAPIKeyError:
-            raise
-        except ExtractionError:
-            raise
-        except Exception as exc:
-            last_exc = exc
-            status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-            is_transient = status_code in (429, 500, 502, 503, 504) or "503" in str(exc) or "UNAVAILABLE" in str(exc)
-            if is_transient and attempt < 2:
-                time.sleep(0.8 * (attempt + 1))
-                continue
-            break
-
-    raise ExtractionError(
-        f"Transaction extraction failed ({type(last_exc).__name__}). Please try again."
-    ) from last_exc
+        )
+        return parse_extraction_response(response, cleaned_transcript)
+    except (MissingAPIKeyError, ExtractionError):
+        raise
+    except Exception as exc:
+        raise ExtractionError(
+            f"Transaction extraction failed ({type(exc).__name__}). Please try again."
+        ) from exc

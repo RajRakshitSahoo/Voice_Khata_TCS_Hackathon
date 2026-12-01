@@ -34,7 +34,8 @@ def test_health_settings_and_spa_serving(api_client: TestClient) -> None:
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "ok"
-    assert body["stt_model"] == "saaras:v4"
+    assert body["stt_model"] == "gemini-3.5-flash-lite"
+    assert body["live_stt_model"] == "gemini-3.5-transcribe-live"
     assert body["extraction_model"] == "gemini-3.5-flash-lite"
 
     upd = api_client.put(

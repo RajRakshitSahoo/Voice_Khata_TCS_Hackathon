@@ -18,7 +18,6 @@ from ai_service import (
     extract_transactions,
     format_detected_language,
     has_gemini_api_key,
-    has_sarvam_api_key,
     transcribe_audio_detailed,
 )
 from database import (
@@ -238,17 +237,9 @@ def _load_extraction_into_state(extraction: ExtractionResponse) -> None:
     st.session_state["last_save_summary"] = None
 
 
-def _render_header(sarvam_ready: bool, gemini_ready: bool) -> None:
-    all_ready = sarvam_ready and gemini_ready
-    badge_cls = "vk-badge" if all_ready else "vk-badge vk-badge-warn"
-    if all_ready:
-        badge_txt = "Sarvam Saaras v4 + Gemini Ready"
-    elif not sarvam_ready and not gemini_ready:
-        badge_txt = "API Keys Required"
-    elif not sarvam_ready:
-        badge_txt = "Sarvam API Key Required"
-    else:
-        badge_txt = "Gemini API Key Required"
+def _render_header(gemini_ready: bool) -> None:
+    badge_cls = "vk-badge" if gemini_ready else "vk-badge vk-badge-warn"
+    badge_txt = "Gemini Voice STT + Extraction Ready" if gemini_ready else "Gemini API Key Required"
     st.markdown(
         f"""
         <div class="vk-header">
@@ -272,19 +263,13 @@ def _render_sidebar() -> None:
             help="Used in polite customer payment reminders.",
         )
         st.divider()
-        if has_sarvam_api_key():
-            st.success("SARVAM_API_KEY detected (Saaras v4 STT).")
-        else:
-            st.warning(
-                "SARVAM_API_KEY not found. Add it to `.env` or `.streamlit/secrets.toml` "
-                "to enable Sarvam Saaras v4 voice transcription."
-            )
         if has_gemini_api_key():
-            st.success("GEMINI_API_KEY detected (Gemini 3.5 Flash-Lite).")
+            st.success("GEMINI_API_KEY detected (Gemini Voice STT + Flash-Lite).")
         else:
             st.warning(
                 "GEMINI_API_KEY not found. Add it to `.env` or `.streamlit/secrets.toml` "
-                "to enable AI transaction extraction. Manual ledger features remain available."
+                "to enable Gemini voice transcription and AI transaction extraction. "
+                "Manual ledger features remain available."
             )
         st.caption(
             "Security: Original voice recordings are processed in memory only and never stored on disk. "
@@ -388,18 +373,13 @@ def _render_dashboard() -> None:
             st.dataframe(df_recent, width="stretch", hide_index=True)
 
 
-def _render_voice_entry(sarvam_ready: bool, gemini_ready: bool) -> None:
+def _render_voice_entry(gemini_ready: bool) -> None:
     st.subheader("Step 1: Record or Upload Voice Transaction")
 
-    if not sarvam_ready:
-        st.warning(
-            "SARVAM_API_KEY is not configured. Add it to `.env` or `.streamlit/secrets.toml` "
-            "to enable Sarvam AI Saaras v4 speech-to-text."
-        )
     if not gemini_ready:
         st.warning(
             "GEMINI_API_KEY is not configured. Add it to `.env` or `.streamlit/secrets.toml` "
-            "to enable Gemini Flash-Lite transaction extraction. Manual rows remain available."
+            "to enable Gemini voice transcription and transaction extraction. Manual rows remain available."
         )
 
     if st.session_state["last_save_summary"]:
@@ -468,10 +448,10 @@ def _render_voice_entry(sarvam_ready: bool, gemini_ready: bool) -> None:
 
     with process_col:
         if st.button(
-            "🎙️ Transcribe Audio (Saaras v4)",
+            "🎙️ Transcribe Audio (Gemini)",
             type="primary",
             width="stretch",
-            disabled=(active_audio is None or not sarvam_ready),
+            disabled=(active_audio is None or not gemini_ready),
         ):
             try:
                 audio_bytes = active_audio.getvalue()
@@ -490,7 +470,7 @@ def _render_voice_entry(sarvam_ready: bool, gemini_ready: bool) -> None:
                     st.session_state["duplicate_stt_skipped"] = True
                 else:
                     known_names = [c["name"] for c in list_customers()]
-                    with st.spinner("Transcribing audio with Sarvam AI Saaras v4..."):
+                    with st.spinner("Transcribing audio with Gemini..."):
                         stt_result = transcribe_audio_detailed(
                             audio_bytes=audio_bytes,
                             mime_type=mime_type,
@@ -566,7 +546,7 @@ def _render_voice_entry(sarvam_ready: bool, gemini_ready: bool) -> None:
             else ""
         )
         st.caption(
-            f"Sarvam Saaras v4 Detected Language: **{st.session_state['stt_detected_language']}**"
+            f"Gemini Detected Language: **{st.session_state['stt_detected_language']}**"
             f"{conf_str}{mode_str}"
         )
 
@@ -987,10 +967,9 @@ def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     init_db()
     _init_session_state()
-    sarvam_ready = has_sarvam_api_key()
     gemini_ready = has_gemini_api_key()
     _render_sidebar()
-    _render_header(sarvam_ready, gemini_ready)
+    _render_header(gemini_ready)
 
     tab_dash, tab_voice, tab_ledger, tab_history, tab_reminders = st.tabs(
         [
@@ -1005,7 +984,7 @@ def main() -> None:
     with tab_dash:
         _render_dashboard()
     with tab_voice:
-        _render_voice_entry(sarvam_ready, gemini_ready)
+        _render_voice_entry(gemini_ready)
     with tab_ledger:
         _render_customer_ledger()
     with tab_history:

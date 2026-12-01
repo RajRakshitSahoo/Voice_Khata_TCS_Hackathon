@@ -15,9 +15,10 @@ if str(ROOT_DIR) not in sys.path:
 
 from ai_service import (  # noqa: E402
     EXTRACTION_MODEL,
+    GEMINI_AUDIO_TRANSCRIBE_MODEL,
     MAX_AUDIO_BYTES,
-    SARVAM_TRANSCRIBE_MODEL,
     TRANSCRIBE_MODEL,
+    AudioTranscriptionOutput,
     ExtractionError,
     ExtractionResponse,
     MissingAPIKeyError,
@@ -25,7 +26,6 @@ from ai_service import (  # noqa: E402
     compute_audio_digest,
     extract_transactions,
     resolve_gemini_api_key,
-    resolve_sarvam_api_key,
     transcribe_audio,
     transcribe_audio_detailed,
 )
@@ -65,21 +65,6 @@ class _FakeModels:
 class _FakeClient:
     def __init__(self, handler):
         self.models = _FakeModels(handler)
-
-
-class _FakeSpeechToText:
-    def __init__(self, handler):
-        self._handler = handler
-        self.calls = []
-
-    def transcribe(self, **kwargs):
-        self.calls.append(kwargs)
-        return self._handler(**kwargs)
-
-
-class _FakeSarvamClient:
-    def __init__(self, handler):
-        self.speech_to_text = _FakeSpeechToText(handler)
 
 
 @pytest.fixture()
@@ -373,23 +358,20 @@ def test_ai_error_handling_missing_key_invalid_json_and_bad_audio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
     monkeypatch.setattr("ai_service.load_dotenv", lambda **kwargs: False)
     with pytest.raises(MissingAPIKeyError):
         resolve_gemini_api_key()
-    with pytest.raises(MissingAPIKeyError):
-        resolve_sarvam_api_key()
 
     with pytest.raises(TranscriptionError):
         transcribe_audio(
-            b"", mime_type="audio/wav", client=_FakeSarvamClient(lambda **k: None)
+            b"", mime_type="audio/wav", client=_FakeClient(lambda **k: None)
         )
 
     with pytest.raises(TranscriptionError):
         transcribe_audio(
             b"\x00" * (MAX_AUDIO_BYTES + 1),
             mime_type="audio/wav",
-            client=_FakeSarvamClient(lambda **k: None),
+            client=_FakeClient(lambda **k: None),
         )
 
     with pytest.raises(TranscriptionError):
@@ -397,23 +379,26 @@ def test_ai_error_handling_missing_key_invalid_json_and_bad_audio(
             b"RIFF" + b"\x00" * 512,
             mime_type="text/plain",
             filename="notes.txt",
-            client=_FakeSarvamClient(lambda **k: None),
+            client=_FakeClient(lambda **k: None),
         )
 
-    noise_client = _FakeSarvamClient(
-        lambda **k: SimpleNamespace(transcript="[inaudible]", language_code="unknown")
+    noise_client = _FakeClient(
+        lambda **k: SimpleNamespace(
+            parsed=AudioTranscriptionOutput(transcript="[inaudible]", language_code="unknown")
+        )
     )
     with pytest.raises(TranscriptionError):
         transcribe_audio(
             b"RIFF" + b"\x00" * 512, mime_type="audio/wav", client=noise_client
         )
 
-    ok_sarvam = _FakeSarvamClient(
+    ok_gemini_stt = _FakeClient(
         lambda **k: SimpleNamespace(
-            transcript="रमेश ने ₹200 उधार लिए।",
-            language_code="hi-IN",
-            language_probability=0.99,
-            request_id="req-123",
+            parsed=AudioTranscriptionOutput(
+                transcript="रमेश ने ₹200 उधार लिए।",
+                language_code="hi-IN",
+                language_probability=0.99,
+            )
         )
     )
     res = transcribe_audio_detailed(
@@ -421,17 +406,14 @@ def test_ai_error_handling_missing_key_invalid_json_and_bad_audio(
         mime_type="audio/wav",
         language_hint="Auto",
         customer_names=["Ramesh"],
-        client=ok_sarvam,
+        client=ok_gemini_stt,
     )
     assert res.transcript == "रमेश ने ₹200 उधार लिए।"
     assert res.language_code == "hi-IN"
     assert res.mode == "codemix"
-    call = ok_sarvam.speech_to_text.calls[0]
-    assert call["model"] == SARVAM_TRANSCRIBE_MODEL == TRANSCRIBE_MODEL == "saaras:v4"
-    assert call["language_code"] == "unknown"
-    assert call["mode"] == "codemix"
-    assert call["input_audio_codec"] == "wav"
-    assert "Ramesh" in call["keyterms"]
+    call = ok_gemini_stt.models.calls[0]
+    assert call["model"] == GEMINI_AUDIO_TRANSCRIBE_MODEL == TRANSCRIBE_MODEL == "gemini-3.5-flash-lite"
+    assert "Ramesh" in call["contents"][1]
 
     # Digest stability prevents duplicate transcription calls
     d1 = compute_audio_digest(b"RIFF" + b"\x00" * 512, "Auto", "auto")
@@ -474,5 +456,5 @@ def test_streamlit_app_renders_cleanly_end_to_end(
     assert len(at.tabs) == 5
     # Verify manual row addition button works and transcript confirmation button is present
     button_labels = [b.label for b in at.button]
-    assert any("Saaras v4" in lbl for lbl in button_labels)
+    assert any("Transcribe Audio (Gemini)" in lbl for lbl in button_labels)
     assert any("Confirm Transcript" in lbl for lbl in button_labels)

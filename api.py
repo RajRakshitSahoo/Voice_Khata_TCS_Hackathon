@@ -26,9 +26,9 @@ from pydantic import BaseModel, Field
 
 from ai_service import (
     EXTRACTION_MODEL,
+    GEMINI_AUDIO_TRANSCRIBE_MODEL,
     GEMINI_LIVE_SAMPLE_RATE,
     GEMINI_LIVE_TRANSCRIBE_MODEL,
-    SARVAM_TRANSCRIBE_MODEL,
     AIServiceError,
     ExtractionError,
     MissingAPIKeyError,
@@ -39,7 +39,6 @@ from ai_service import (
     extract_transactions,
     format_detected_language,
     has_gemini_api_key,
-    has_sarvam_api_key,
     transcribe_audio_detailed,
 )
 import database as db_mod
@@ -296,11 +295,12 @@ class MergeCustomersRequest(BaseModel):
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
     init_db(db_path=_db_path())
+    gemini_ready = has_gemini_api_key()
     return {
         "status": "ok",
-        "sarvam_ready": has_sarvam_api_key(),
-        "gemini_ready": has_gemini_api_key(),
-        "stt_model": SARVAM_TRANSCRIBE_MODEL,
+        "sarvam_ready": gemini_ready,
+        "gemini_ready": gemini_ready,
+        "stt_model": GEMINI_AUDIO_TRANSCRIBE_MODEL,
         "live_stt_model": GEMINI_LIVE_TRANSCRIBE_MODEL,
         "live_audio_format": f"audio/pcm;rate={GEMINI_LIVE_SAMPLE_RATE}",
         "extraction_model": EXTRACTION_MODEL,
@@ -345,17 +345,6 @@ def api_dashboard() -> dict[str, Any]:
                 payment_today_paise += int(tx["amount_paise"])
 
     notifications: list[dict[str, Any]] = []
-    if not has_sarvam_api_key():
-        notifications.append(
-            {
-                "id": "missing-sarvam",
-                "level": "warning",
-                "key": "missing_sarvam",
-                "params": {},
-                "title": "Sarvam AI Key Missing",
-                "message": "Set SARVAM_API_KEY in .env to enable Saaras v4 voice transcription.",
-            }
-        )
     if not has_gemini_api_key():
         notifications.append(
             {
@@ -364,7 +353,7 @@ def api_dashboard() -> dict[str, Any]:
                 "key": "missing_gemini",
                 "params": {},
                 "title": "Gemini API Key Missing",
-                "message": "Set GEMINI_API_KEY in .env to enable structured transaction extraction.",
+                "message": "Set GEMINI_API_KEY in .env to enable Gemini voice transcription and transaction extraction.",
             }
         )
 
