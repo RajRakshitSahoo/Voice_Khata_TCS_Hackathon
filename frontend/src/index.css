@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Noto Sans Devanagari", "Noto Sans Bengali", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-heading: "Manrope", "Noto Sans Devanagari", "Noto Sans Bengali", "Inter", sans-serif;
+  --color-ivory: #F6F5EF;
+  --color-ivory-dark: #ECEAE0;
+  --color-forest: #173D32;
+  --color-forest-hover: #1E4D3F;
+  --color-muted-green: #39785B;
+  --color-amber-gold: #D9A65A;
+  --color-charcoal: #282E2B;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #F6F5EF;
+    color: #282E2B;
+    line-height: 1.55;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4, .font-heading {
+    font-family: var(--font-heading);
+    letter-spacing: -0.015em;
+  }
+
+  /* Hindi (Devanagari) script typography — prevent clipped matras and tight tracking */
+  body[data-lang="hi"] {
+    font-family: "Noto Sans Devanagari", "Inter", sans-serif;
+    line-height: 1.68;
+    word-spacing: 0.04em;
+    letter-spacing: 0;
+  }
+
+  body[data-lang="hi"] h1,
+  body[data-lang="hi"] h2,
+  body[data-lang="hi"] h3,
+  body[data-lang="hi"] h4,
+  body[data-lang="hi"] .font-heading {
+    font-family: "Noto Sans Devanagari", "Manrope", sans-serif;
+    letter-spacing: 0;
+    line-height: 1.48;
+  }
+
+  /* Bengali script typography — generous line height and zero negative tracking */
+  body[data-lang="bn"] {
+    font-family: "Noto Sans Bengali", "Inter", sans-serif;
+    line-height: 1.72;
+    word-spacing: 0.04em;
+    letter-spacing: 0;
+  }
+
+  body[data-lang="bn"] h1,
+  body[data-lang="bn"] h2,
+  body[data-lang="bn"] h3,
+  body[data-lang="bn"] h4,
+  body[data-lang="bn"] .font-heading {
+    font-family: "Noto Sans Bengali", "Manrope", sans-serif;
+    letter-spacing: 0;
+    line-height: 1.52;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.khata-ledger-line {
+  background-image: linear-gradient(to right, rgba(217, 166, 90, 0.45), rgba(57, 120, 91, 0.25));
+  height: 2px;
+}
+
+@keyframes pulseRing {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+.mic-pulse-ring {
+  animation: pulseRing 1.8s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}

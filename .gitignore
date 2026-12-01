@@ -1,0 +1,9 @@
+.env
+.streamlit/secrets.toml
+*.db
+shop_settings.json
+__pycache__/
+.pytest_cache/
+.venv/
+frontend/node_modules/
+frontend/dist/
